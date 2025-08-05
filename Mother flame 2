@@ -1,0 +1,141 @@
+import requests
+import random
+import time
+import json
+import datetime
+import signal
+import sys
+import logging
+from typing import List, Dict
+
+# إعداد التسجيل (Logging) لحفظ الأخطاء والمعلومات
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('spam_bot.log', encoding='utf-8'),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
+
+# متغيرات عالمية
+running = True
+start_time = time.time()
+sent_total = 0
+
+def load_configs(config_file: str = "config.json") -> List[Dict]:
+    """تحميل إعدادات الحسابات من ملف JSON"""
+    try:
+        with open(config_file, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        logger.error("ملف config.json غير موجود!")
+        sys.exit(1)
+    except json.JSONDecodeError:
+        logger.error("خطأ في صيغة ملف config.json!")
+        sys.exit(1)
+
+def send_message(token: str, channel_id: str, content: str) -> bool:
+    """إرسال رسالة إلى قناة Discord"""
+    url = f"https://discord.com/api/v9/channels/{channel_id}/messages"
+    headers = {
+        "Authorization": token,
+        "Content-Type": "application/json",
+        "User-Agent": "DiscordBot (SelfBot, v1.0)"
+    }
+    json_data = {"content": content}
+    
+    try:
+        response = requests.post(url, headers=headers, json=json_data)
+        if response.status_code in (200, 201):
+            logger.info(f"تم إرسال الرسالة: {content}")
+            return True
+        elif response.status_code == 429:
+            retry_after = response.json().get("retry_after", 1)
+            logger.warning(f"تم الوصول لحد السبام، الانتظار لمدة {retry_after} ثانية")
+            time.sleep(retry_after)
+            return False
+        else:
+            logger.error(f"فشل إرسال الرسالة: {response.status_code} - {response.text}")
+            return False
+    except requests.RequestException as e:
+        logger.error(f"خطأ أثناء الإرسال: {e}")
+        return False
+
+def test_token(token: str, channel_id: str) -> bool:
+    """اختبار صحة التوكن"""
+    return send_message(token, channel_id, ".")
+
+def save_stats():
+    """حفظ إحصائيات التشغيل"""
+    elapsed = time.time() - start_time
+    elapsed_str = str(datetime.timedelta(seconds=int(elapsed)))
+    with open("msg.txt", "a", encoding="utf-8") as f:
+        f.write(f"الرسائل المرسلة: {sent_total} | الوقت المنقضي: {elapsed_str}\n")
+    logger.info(f"تم التوقف. إجمالي الرسائل المرسلة: {sent_total}, الوقت المنقضي: {elapsed_str}")
+
+def signal_handler(sig, frame):
+    """معالجة إشارة التوقف"""
+    global running
+    running = False
+    save_stats()
+    sys.exit(0)
+
+signal.signal(signal.SIGINT, signal_handler)
+
+def main():
+    global sent_total
+    configs = load_configs()
+    active_accounts = []
+
+    # اختبار الحسابات
+    for cfg in configs:
+        token = cfg.get("token")
+        channel_id = cfg.get("channel_id")
+        messages = cfg.get("messages", [])
+        
+        if not all([token, channel_id, messages]):
+            logger.error(f"إعدادات غير مكتملة للحساب: {token[:15]}...")
+            continue
+            
+        if test_token(token, channel_id):
+            active_accounts.append({
+                "token": token,
+                "channel_id": channel_id,
+                "messages": messages.copy(),
+                "original_messages": messages.copy()
+            })
+            logger.info(f"تم التحقق من الحساب: {token[:15]}...")
+        else:
+            logger.error(f"فشل التحقق من الحساب: {token[:15]}...")
+
+    if not active_accounts:
+        logger.error("لم يتم العثور على حسابات صالحة!")
+        return
+
+    logger.info(f"[✓] تم التحقق من {len(active_accounts)} حساب(ات). بدء حلقة السبام...")
+
+    while running:
+        for acc in active_accounts:
+            if not running:
+                break
+                
+            if not acc["messages"]:
+                acc["messages"] = random.sample(acc["original_messages"], len(acc["original_messages"]))
+
+            msg = acc["messages"].pop(0)
+            if send_message(acc["token"], acc["channel_id"], msg):
+                sent_total += 1
+            else:
+                logger.warning(f"فشل إرسال الرسالة: {msg}")
+            
+            # تأخير عشوائي بين 0.4 و1 ثانية لتجنب الحظر
+            time.sleep(random.uniform(0.4, 1.0))
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        logger.error(f"خطأ غير متوقع: {e}")
+        save_stats()
